@@ -8,11 +8,15 @@ import (
 	"io/fs"
 	"reflect"
 	"runtime"
+	"time"
 )
 
-var migrations []Migration = []Migration{
-	MigrationFunc(createMigrationsTable),
-}
+const (
+	bootstrapAttempts = 5
+	bootstrapDelay    = 100 * time.Millisecond
+)
+
+var migrations []Migration
 
 type Migration interface {
 	Name() string
@@ -53,6 +57,10 @@ func RegisterFunc(migration func(ctx context.Context, tx *sql.Tx) error) {
 // Run fails before executing any migration if two registered migrations share a
 // name, if the source code of a migration cannot be found, or if the checksum
 // of an applied migration differs from the recorded one.
+//
+// Run holds a lock in the database while it works. Concurrent calls against the
+// same database, also from other processes or hosts, wait for each other. The
+// lock occupies a connection, so db has to allow at least two open connections.
 func Run(db *sql.DB, sources fs.FS) error {
 	if err := checkUniqueNames(migrations); err != nil {
 		return err
@@ -62,16 +70,26 @@ func Run(db *sql.DB, sources fs.FS) error {
 		return err
 	}
 
-	ctx := context.Background()
-
-	// The table has to exist before it can be asked for applied migrations.
-	err = inTx(ctx, db, func(tx *sql.Tx) error {
-		return createMigrationsTable(ctx, tx)
-	})
-	if err != nil {
-		return err
+	if db.Stats().MaxOpenConnections == 1 {
+		return errors.New("migrations need two connections, but the database handle is limited to one")
 	}
 
+	runMutex.Lock()
+	defer runMutex.Unlock()
+
+	ctx := context.Background()
+
+	if err := bootstrap(ctx, db); err != nil {
+		return err
+	}
+	return withLock(ctx, db, func(l *lock) error {
+		return run(ctx, db, l, migrations, checksums)
+	})
+}
+
+// run executes the pending migrations while l is held. Otherwise the set of
+// applied migrations could change in the meantime.
+func run(ctx context.Context, db *sql.DB, l *lock, migrations []Migration, checksums map[string]sql.NullString) error {
 	applied, err := appliedChecksums(ctx, db)
 	if err != nil {
 		return err
@@ -92,7 +110,11 @@ func Run(db *sql.DB, sources fs.FS) error {
 
 	for _, m := range pending {
 		err := inTx(ctx, db, func(tx *sql.Tx) error {
-			return apply(ctx, tx, m, checksums[m.Name()])
+			if err := apply(ctx, tx, m, checksums[m.Name()]); err != nil {
+				return err
+			}
+			// Without the lock, another process may be executing m as well.
+			return l.check(ctx)
 		})
 		if err != nil {
 			return err
@@ -101,12 +123,10 @@ func Run(db *sql.DB, sources fs.FS) error {
 	return nil
 }
 
-// computeChecksums returns the checksums of the given migrations by name. The
-// bootstrap migration has none, because its source belongs to this library and
-// not to the caller.
+// computeChecksums returns the checksums of the given migrations by name.
 func computeChecksums(migrations []Migration, sources fs.FS) (map[string]sql.NullString, error) {
 	checksums := make(map[string]sql.NullString, len(migrations))
-	for _, m := range migrations[1:] {
+	for _, m := range migrations {
 		sum, err := checksum(m, sources)
 		if err != nil {
 			return nil, fmt.Errorf("cannot compute the checksum of migration %q: %w", m.Name(), err)
@@ -128,7 +148,8 @@ func checkUniqueNames(migrations []Migration) error {
 }
 
 // appliedChecksums returns the recorded checksums of all applied migrations by
-// name. The checksum is NULL for the bootstrap migration.
+// name. Earlier versions of this library also recorded the creation of their own
+// table, with NULL as checksum.
 func appliedChecksums(ctx context.Context, db *sql.DB) (map[string]sql.NullString, error) {
 	rows, err := db.QueryContext(ctx, "SELECT name, checksum FROM migrations")
 	if err != nil {
@@ -161,13 +182,40 @@ func inTx(ctx context.Context, db *sql.DB, f func(tx *sql.Tx) error) error {
 	if err != nil {
 		return err
 	}
+	// Only has an effect if f panics. Otherwise the connection would leak.
+	defer tx.Rollback()
+
 	if err := f(tx); err != nil {
 		return errors.Join(err, tx.Rollback())
 	}
 	return tx.Commit()
 }
 
-func createMigrationsTable(ctx context.Context, tx *sql.Tx) error {
+// bootstrap creates the tables of this library. That happens without the lock,
+// which needs one of them.
+//
+// CREATE TABLE IF NOT EXISTS is not safe against concurrent execution: in
+// PostgreSQL it can fail with a unique violation in the system catalog. The next
+// attempt then finds the tables of the other process. The errors differ between
+// databases, so every error is retried.
+func bootstrap(ctx context.Context, db *sql.DB) error {
+	var err error
+	for attempt := range bootstrapAttempts {
+		if attempt > 0 {
+			time.Sleep(bootstrapDelay)
+		}
+		err = inTx(ctx, db, func(tx *sql.Tx) error {
+			return createTables(ctx, tx)
+		})
+		if err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("cannot create the tables of the migrator: %w", err)
+}
+
+// createTables creates the tables of this library if they do not exist yet.
+func createTables(ctx context.Context, tx *sql.Tx) error {
 	statement := `
 			CREATE TABLE IF NOT EXISTS migrations (
 				id SERIAL PRIMARY KEY,
@@ -176,6 +224,8 @@ func createMigrationsTable(ctx context.Context, tx *sql.Tx) error {
 				executed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 			)
 		`
-	_, err := tx.ExecContext(ctx, statement)
-	return err
+	if _, err := tx.ExecContext(ctx, statement); err != nil {
+		return err
+	}
+	return createLockTable(ctx, tx)
 }

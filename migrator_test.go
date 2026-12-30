@@ -20,6 +20,19 @@ import (
 var sources embed.FS
 
 func connectToDB(t *testing.T) *sql.DB {
+	return open(t, startPostgres(t))
+}
+
+func open(t *testing.T, connStr string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("postgres", connStr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+func startPostgres(t *testing.T) string {
 	ctx := context.Background()
 
 	pgContainer, err := postgres.Run(
@@ -44,12 +57,10 @@ func connectToDB(t *testing.T) *sql.DB {
 	})
 
 	connStr, err := pgContainer.ConnectionString(ctx, "sslmode=disable")
-
-	db, err := sql.Open("postgres", connStr)
 	if err != nil {
-		panic(err)
+		t.Fatal(err)
 	}
-	return db
+	return connStr
 }
 
 func TestMigrate(t *testing.T) {
@@ -77,7 +88,7 @@ func TestMigrate(t *testing.T) {
 	if err != nil {
 		panic(err.Error())
 	}
-	if count != 2 {
+	if count != 1 {
 		t.Errorf("there were %v migrations", count)
 	}
 }
@@ -101,6 +112,12 @@ func TestMigrationWasAlreadyApplied(t *testing.T) {
 	err := migrator.Run(db, sources)
 	if err != nil {
 		panic(err.Error())
+	}
+
+	// Databases of earlier versions contain this entry. It must be ignored.
+	_, err = db.Exec("INSERT INTO migrations (name) VALUES ('github.com/gossie/migrator.createMigrationsTable')")
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	err = migrator.Run(db, sources)

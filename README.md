@@ -4,6 +4,7 @@ A library to perform database migrations for Go projects. Migrations are plain G
 
 - Every migration runs only once and in its own transaction.
 - Checksums detect migrations that were changed after they had been applied.
+- A lock in the database prevents several instances from migrating at the same time.
 - The library only uses `database/sql`, you choose the driver.
 
 Currently, only PostgreSQL is supported.
@@ -94,11 +95,19 @@ The checksum covers the source code of the migration function or the `Migrate` m
 
 `Run` also returns an error if the source code of a registered migration is not part of the given sources.
 
+### Locking
+
+`Run` holds a lock while it works. If several instances of your application start at the same time, for example as containers, one of them executes the migrations. The others wait and then skip what has already been applied.
+
+The lock is a row in the table `migrations_lock`, which the library creates itself. `Run` updates the row in a transaction that stays open until all migrations are done. If the instance that holds the lock dies, the database releases it when the connection ends. If only the connection of the lock is lost, `Run` rolls back the current migration and returns an error.
+
+The lock occupies a connection, so the `*sql.DB` must allow at least two open connections.
+
 ## Limitations
 
 - Changes to helper functions, constants or struct fields that a migration uses are not detected.
 - `Run` accepts a single `fs.FS`, and `go:embed` only reaches files in the embedding package's directory and below.
-- There is no locking. Do not run migrations against the same database concurrently, for example from several instances that start at the same time.
+- The transaction of the lock is idle while a migration runs. If PostgreSQL is configured with `idle_in_transaction_session_timeout`, it must be longer than your longest migration.
 - There are no down migrations.
 
 ## Development
