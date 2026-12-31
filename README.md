@@ -133,7 +133,7 @@ Use the driver name `sqlserver` with `sql.Open`. Changes to the schema are rolle
 
 ## Development
 
-The tests start a PostgreSQL, a MySQL and a SQL Server container and require a running Docker daemon. By running them, you accept the [license terms of the SQL Server image](https://go.microsoft.com/fwlink/?linkid=857698). SQL Server needs at least 2 GB of memory.
+The tests start a PostgreSQL, a MySQL and a SQL Server container and require a running Docker daemon. By running them, you accept Microsoft's license terms for the [SQL Server image](https://mcr.microsoft.com/en-us/artifact/mar/mssql/server/about). It runs the Developer Edition, which must not be used in production. SQL Server needs at least 2 GB of memory.
 
 ```sh
 go test ./...
