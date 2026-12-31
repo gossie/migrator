@@ -58,10 +58,20 @@ func RegisterFunc(migration func(ctx context.Context, tx *sql.Tx) error) {
 // name, if the source code of a migration cannot be found, or if the checksum
 // of an applied migration differs from the recorded one.
 //
+// MySQL implicitly commits on statements that change the schema, such as CREATE
+// TABLE. If a migration fails there, everything up to its last such statement
+// stays in the database, although the migration is not recorded. Therefore, a
+// migration for MySQL should either consist of a single schema change or only
+// change data.
+//
 // Run holds a lock in the database while it works. Concurrent calls against the
 // same database, also from other processes or hosts, wait for each other. The
 // lock occupies a connection, so db has to allow at least two open connections.
-func Run(db *sql.DB, sources fs.FS) error {
+func Run(db *sql.DB, dialect Dialect, sources fs.FS) error {
+	d, ok := dialects[dialect]
+	if !ok {
+		return fmt.Errorf("unknown dialect %d, use one of the constants of this package", dialect)
+	}
 	if err := checkUniqueNames(migrations); err != nil {
 		return err
 	}
@@ -79,17 +89,17 @@ func Run(db *sql.DB, sources fs.FS) error {
 
 	ctx := context.Background()
 
-	if err := bootstrap(ctx, db); err != nil {
+	if err := bootstrap(ctx, db, d); err != nil {
 		return err
 	}
-	return withLock(ctx, db, func(l *lock) error {
-		return run(ctx, db, l, migrations, checksums)
+	return withLock(ctx, db, d, func(l *lock) error {
+		return run(ctx, db, d, l, migrations, checksums)
 	})
 }
 
 // run executes the pending migrations while l is held. Otherwise the set of
 // applied migrations could change in the meantime.
-func run(ctx context.Context, db *sql.DB, l *lock, migrations []Migration, checksums map[string]sql.NullString) error {
+func run(ctx context.Context, db *sql.DB, d dialect, l *lock, migrations []Migration, checksums map[string]sql.NullString) error {
 	applied, err := appliedChecksums(ctx, db)
 	if err != nil {
 		return err
@@ -110,10 +120,12 @@ func run(ctx context.Context, db *sql.DB, l *lock, migrations []Migration, check
 
 	for _, m := range pending {
 		err := inTx(ctx, db, func(tx *sql.Tx) error {
-			if err := apply(ctx, tx, m, checksums[m.Name()]); err != nil {
+			if err := apply(ctx, tx, d, m, checksums[m.Name()]); err != nil {
 				return err
 			}
-			// Without the lock, another process may be executing m as well.
+			// Without the lock, another process may be executing m as well. This
+			// comes after recording m, because MySQL cannot roll back schema
+			// changes, and then m should be recorded, too.
 			return l.check(ctx)
 		})
 		if err != nil {
@@ -169,11 +181,11 @@ func appliedChecksums(ctx context.Context, db *sql.DB) (map[string]sql.NullStrin
 	return applied, rows.Err()
 }
 
-func apply(ctx context.Context, tx *sql.Tx, m Migration, checksum sql.NullString) error {
+func apply(ctx context.Context, tx *sql.Tx, d dialect, m Migration, checksum sql.NullString) error {
 	if err := m.Migrate(ctx, tx); err != nil {
 		return err
 	}
-	_, err := tx.ExecContext(ctx, "INSERT INTO migrations (name, checksum) VALUES ($1, $2)", m.Name(), checksum)
+	_, err := tx.ExecContext(ctx, d.insertMigration, m.Name(), checksum)
 	return err
 }
 
@@ -198,14 +210,14 @@ func inTx(ctx context.Context, db *sql.DB, f func(tx *sql.Tx) error) error {
 // PostgreSQL it can fail with a unique violation in the system catalog. The next
 // attempt then finds the tables of the other process. The errors differ between
 // databases, so every error is retried.
-func bootstrap(ctx context.Context, db *sql.DB) error {
+func bootstrap(ctx context.Context, db *sql.DB, d dialect) error {
 	var err error
 	for attempt := range bootstrapAttempts {
 		if attempt > 0 {
 			time.Sleep(bootstrapDelay)
 		}
 		err = inTx(ctx, db, func(tx *sql.Tx) error {
-			return createTables(ctx, tx)
+			return createTables(ctx, tx, d)
 		})
 		if err == nil {
 			return nil
@@ -215,16 +227,8 @@ func bootstrap(ctx context.Context, db *sql.DB) error {
 }
 
 // createTables creates the tables of this library if they do not exist yet.
-func createTables(ctx context.Context, tx *sql.Tx) error {
-	statement := `
-			CREATE TABLE IF NOT EXISTS migrations (
-				id SERIAL PRIMARY KEY,
-				name VARCHAR(256) NOT NULL,
-				checksum TEXT,
-				executed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-			)
-		`
-	if _, err := tx.ExecContext(ctx, statement); err != nil {
+func createTables(ctx context.Context, tx *sql.Tx, d dialect) error {
+	if _, err := tx.ExecContext(ctx, d.createMigrationsTable); err != nil {
 		return err
 	}
 	return createLockTable(ctx, tx)

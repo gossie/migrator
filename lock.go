@@ -27,7 +27,7 @@ type lock struct {
 // The lock occupies a connection of its own. It cannot share the one of the
 // migrations, because they are committed one by one, and because some databases
 // implicitly commit on DDL statements.
-func withLock(ctx context.Context, db *sql.DB, f func(l *lock) error) error {
+func withLock(ctx context.Context, db *sql.DB, d dialect, f func(l *lock) error) error {
 	// Read committed, because stricter levels may report a conflict instead of
 	// waiting for the current holder.
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -37,6 +37,14 @@ func withLock(ctx context.Context, db *sql.DB, f func(l *lock) error) error {
 	// There is nothing worth committing. If the rollback fails, the connection
 	// is broken and the lock is gone anyway.
 	defer tx.Rollback()
+
+	if d.prepareLock != nil {
+		restore, err := d.prepareLock(ctx, tx)
+		if err != nil {
+			return fmt.Errorf("cannot acquire the migration lock: %w", err)
+		}
+		defer restore()
+	}
 
 	l := &lock{tx: tx}
 	if err := l.touch(ctx); err != nil {

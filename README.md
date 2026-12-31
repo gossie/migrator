@@ -2,12 +2,12 @@
 
 A library to perform database migrations for Go projects. Migrations are plain Go functions that are compiled into your application.
 
-- Every migration runs only once and in its own transaction.
+- Every migration runs only once and in its own transaction (see [MySQL](#mysql) for a restriction).
 - Checksums detect migrations that were changed after they had been applied.
 - A lock in the database prevents several instances from migrating at the same time.
 - The library only uses `database/sql`, you choose the driver.
 
-Currently, only PostgreSQL is supported.
+PostgreSQL and MySQL are supported.
 
 ## Installation
 
@@ -15,7 +15,7 @@ Currently, only PostgreSQL is supported.
 go get github.com/gossie/migrator
 ```
 
-You also need a PostgreSQL driver, for example [`github.com/lib/pq`](https://github.com/lib/pq).
+You also need a driver for your database, for example [`github.com/lib/pq`](https://github.com/lib/pq) for PostgreSQL or [`github.com/go-sql-driver/mysql`](https://github.com/go-sql-driver/mysql) for MySQL.
 
 ## Usage
 
@@ -38,7 +38,7 @@ var sources embed.FS
 func Run(db *sql.DB) error {
 	migrator.RegisterFunc(createUsers)
 	migrator.Register(addEmail{})
-	return migrator.Run(db, sources)
+	return migrator.Run(db, migrator.PostgreSQL, sources)
 }
 
 // A function is the simplest form of a migration.
@@ -57,6 +57,8 @@ func (addEmail) Migrate(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 ```
+
+The second argument of `migrator.Run` is the dialect of your database, `migrator.PostgreSQL` or `migrator.MySQL`.
 
 Then run the migrations when your application starts:
 
@@ -103,16 +105,29 @@ The lock is a row in the table `migrations_lock`, which the library creates itse
 
 The lock occupies a connection, so the `*sql.DB` must allow at least two open connections.
 
+### MySQL
+
+MySQL cannot roll back changes to the schema. A statement such as `CREATE TABLE` or `ALTER TABLE` immediately and permanently saves everything the migration has done so far. If a later statement fails, these changes stay in the database, but the migration is not recorded and is executed again by the next `Run`.
+
+Therefore, a migration for MySQL should do only one of the following:
+
+- execute a single statement that changes the schema, or
+- change only data (`INSERT`, `UPDATE`, `DELETE`), with as many statements as you like.
+
+If a schema change was applied but not recorded, for example because the application crashed in between, you have to undo it manually before the next `Run`.
+
+By default, `github.com/go-sql-driver/mysql` accepts only one statement per `Exec`. Use several calls, or set `multiStatements=true` in the connection string.
+
 ## Limitations
 
 - Changes to helper functions, constants or struct fields that a migration uses are not detected.
 - `Run` accepts a single `fs.FS`, and `go:embed` only reaches files in the embedding package's directory and below.
-- The transaction of the lock is idle while a migration runs. If PostgreSQL is configured with `idle_in_transaction_session_timeout`, it must be longer than your longest migration.
+- The transaction of the lock is idle while a migration runs. If PostgreSQL is configured with `idle_in_transaction_session_timeout`, it must be longer than your longest migration. The same applies to `wait_timeout` in MySQL, which is 8 hours by default.
 - There are no down migrations.
 
 ## Development
 
-The tests start a PostgreSQL container and require a running Docker daemon.
+The tests start a PostgreSQL and a MySQL container and require a running Docker daemon.
 
 ```sh
 go test ./...
