@@ -33,6 +33,11 @@ func createSlowlyMySQL(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
+func createSlowlyMSSQL(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, "WAITFOR DELAY '00:00:00.5'; CREATE TABLE slow (id INT PRIMARY KEY)")
+	return err
+}
+
 func panicking(ctx context.Context, tx *sql.Tx) error {
 	panic("test")
 }
@@ -56,6 +61,27 @@ func losingLockMySQL(ctx context.Context, tx *sql.Tx) error {
 		return err
 	}
 	_, err = tx.ExecContext(ctx, fmt.Sprintf("KILL %d", id))
+	return err
+}
+
+// SQL Server does not allow KILL in a transaction, so this needs a connection of
+// its own.
+func losingLockMSSQL(ctx context.Context, tx *sql.Tx) error {
+	var id int
+	err := tx.QueryRowContext(ctx, `
+		SELECT DISTINCT request_session_id FROM sys.dm_tran_locks
+		WHERE resource_database_id = DB_ID() AND resource_type = 'KEY' AND request_mode = 'X'
+			AND request_session_id <> @@SPID
+	`).Scan(&id)
+	if err != nil {
+		return err
+	}
+	db, err := sql.Open(mssqlServer.driver, mssqlServer.connStr)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	_, err = db.ExecContext(ctx, fmt.Sprintf("KILL %d", id))
 	return err
 }
 

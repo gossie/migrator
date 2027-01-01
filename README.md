@@ -7,7 +7,7 @@ A library to perform database migrations for Go projects. Migrations are plain G
 - A lock in the database prevents several instances from migrating at the same time.
 - The library only uses `database/sql`, you choose the driver.
 
-PostgreSQL and MySQL are supported.
+PostgreSQL, MySQL and Microsoft SQL Server are supported.
 
 ## Installation
 
@@ -15,7 +15,7 @@ PostgreSQL and MySQL are supported.
 go get github.com/gossie/migrator
 ```
 
-You also need a driver for your database, for example [`github.com/lib/pq`](https://github.com/lib/pq) for PostgreSQL or [`github.com/go-sql-driver/mysql`](https://github.com/go-sql-driver/mysql) for MySQL.
+You also need a driver for your database, for example [`github.com/lib/pq`](https://github.com/lib/pq) for PostgreSQL, [`github.com/go-sql-driver/mysql`](https://github.com/go-sql-driver/mysql) for MySQL or [`github.com/microsoft/go-mssqldb`](https://github.com/microsoft/go-mssqldb) for SQL Server.
 
 ## Usage
 
@@ -58,7 +58,7 @@ func (addEmail) Migrate(ctx context.Context, tx *sql.Tx) error {
 }
 ```
 
-The second argument of `migrator.Run` is the dialect of your database, `migrator.PostgreSQL` or `migrator.MySQL`.
+The second argument of `migrator.Run` is the dialect of your database, `migrator.PostgreSQL`, `migrator.MySQL` or `migrator.MSSQL`.
 
 Then run the migrations when your application starts:
 
@@ -118,6 +118,12 @@ If a schema change was applied but not recorded, for example because the applica
 
 By default, `github.com/go-sql-driver/mysql` accepts only one statement per `Exec`. Use several calls, or set `multiStatements=true` in the connection string.
 
+### SQL Server
+
+Use the driver name `sqlserver` with `sql.Open`. Changes to the schema are rolled back if a migration fails, as in PostgreSQL.
+
+`GO` is a command of tools such as `sqlcmd`, not of the database. Where a script would need it, for example before `CREATE VIEW` or `CREATE PROCEDURE`, use a separate `Exec` instead. Statements that SQL Server does not allow in a transaction, such as `ALTER DATABASE`, cannot be used in a migration.
+
 ## Limitations
 
 - Changes to helper functions, constants or struct fields that a migration uses are not detected.
@@ -127,7 +133,7 @@ By default, `github.com/go-sql-driver/mysql` accepts only one statement per `Exe
 
 ## Development
 
-The tests start a PostgreSQL and a MySQL container and require a running Docker daemon.
+The tests start a PostgreSQL, a MySQL and a SQL Server container and require a running Docker daemon. By running them, you accept Microsoft's license terms for the [SQL Server image](https://mcr.microsoft.com/en-us/artifact/mar/mssql/server/about). It runs the Developer Edition, which must not be used in production. SQL Server needs at least 2 GB of memory.
 
 ```sh
 go test ./...

@@ -206,7 +206,7 @@ func inTx(ctx context.Context, db *sql.DB, f func(tx *sql.Tx) error) error {
 // bootstrap creates the tables of this library. That happens without the lock,
 // which needs one of them.
 //
-// CREATE TABLE IF NOT EXISTS is not safe against concurrent execution: in
+// Creating a table only if it does not exist is not safe against concurrent execution: in
 // PostgreSQL it can fail with a unique violation in the system catalog. The next
 // attempt then finds the tables of the other process. The errors differ between
 // databases, so every error is retried.
@@ -231,5 +231,5 @@ func createTables(ctx context.Context, tx *sql.Tx, d dialect) error {
 	if _, err := tx.ExecContext(ctx, d.createMigrationsTable); err != nil {
 		return err
 	}
-	return createLockTable(ctx, tx)
+	return createLockTable(ctx, tx, d)
 }

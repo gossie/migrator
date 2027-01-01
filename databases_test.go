@@ -13,7 +13,9 @@ import (
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/gossie/migrator"
 	_ "github.com/lib/pq"
+	_ "github.com/microsoft/go-mssqldb"
 	"github.com/testcontainers/testcontainers-go"
+	"github.com/testcontainers/testcontainers-go/modules/mssql"
 	"github.com/testcontainers/testcontainers-go/modules/mysql"
 	"github.com/testcontainers/testcontainers-go/modules/postgres"
 	"github.com/testcontainers/testcontainers-go/wait"
@@ -27,7 +29,7 @@ type migration = func(ctx context.Context, tx *sql.Tx) error
 // database describes a supported database and the migrations that need its
 // specific SQL.
 type database struct {
-	name         string // also the name of the driver
+	name         string
 	dialect      migrator.Dialect
 	server       *server
 	createSlowly migration
@@ -37,6 +39,7 @@ type database struct {
 var databases = []database{
 	{"postgres", migrator.PostgreSQL, postgresServer, createSlowlyPostgres, losingLockPostgres},
 	{"mysql", migrator.MySQL, mysqlServer, createSlowlyMySQL, losingLockMySQL},
+	{"mssql", migrator.MSSQL, mssqlServer, createSlowlyMSSQL, losingLockMSSQL},
 }
 
 func forEachDatabase(t *testing.T, f func(t *testing.T, d database)) {
@@ -51,7 +54,7 @@ func (d database) connect(t *testing.T) *sql.DB {
 
 func (d database) open(t *testing.T, connStr string) *sql.DB {
 	t.Helper()
-	db, err := sql.Open(d.name, connStr)
+	db, err := sql.Open(d.server.driver, connStr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,16 +65,16 @@ func (d database) open(t *testing.T, connStr string) *sql.DB {
 // slow. Every test uses a database of its own.
 type server struct {
 	driver string
-	run    func(ctx context.Context) (container testcontainers.Container, connStr string, err error)
+	// initial is the name of an existing database in the connection string. It
+	// is only used to create the databases of the tests.
+	initial string
+	run     func(ctx context.Context) (container testcontainers.Container, connStr string, err error)
 
 	container testcontainers.Container
 	connStr   string
 	err       error
 	databases int
 }
-
-// initialDatabase is only used to create the databases of the tests.
-const initialDatabase = "initial"
 
 // newDatabase returns the connection string of a new, empty database. It starts
 // the container if necessary.
@@ -94,17 +97,18 @@ func (s *server) newDatabase(t *testing.T) string {
 	if _, err := db.Exec("CREATE DATABASE " + name); err != nil {
 		t.Fatal(err)
 	}
-	return strings.Replace(s.connStr, "/"+initialDatabase, "/"+name, 1)
+	return strings.Replace(s.connStr, s.initial, name, 1)
 }
 
 var (
-	postgresServer = &server{driver: "postgres", run: runPostgres}
-	mysqlServer    = &server{driver: "mysql", run: runMySQL}
+	postgresServer = &server{driver: "postgres", initial: "initial", run: runPostgres}
+	mysqlServer    = &server{driver: "mysql", initial: "initial", run: runMySQL}
+	mssqlServer    = &server{driver: "sqlserver", initial: "master", run: runMSSQL}
 )
 
 func TestMain(m *testing.M) {
 	code := m.Run()
-	for _, s := range []*server{postgresServer, mysqlServer} {
+	for _, s := range []*server{postgresServer, mysqlServer, mssqlServer} {
 		if err := testcontainers.TerminateContainer(s.container); err != nil {
 			fmt.Fprintln(os.Stderr, "failed to terminate a container:", err)
 			code = 1
@@ -117,7 +121,7 @@ func runPostgres(ctx context.Context) (testcontainers.Container, string, error) 
 	container, err := postgres.Run(
 		ctx,
 		"postgres:19.0-alpine",
-		postgres.WithDatabase(initialDatabase),
+		postgres.WithDatabase("initial"),
 		postgres.WithUsername("postgres"),
 		postgres.WithPassword("postgres"),
 		testcontainers.WithWaitStrategyAndDeadline(startupTimeout,
@@ -135,7 +139,7 @@ func runMySQL(ctx context.Context) (testcontainers.Container, string, error) {
 	container, err := mysql.Run(
 		ctx,
 		"mysql:8.4",
-		mysql.WithDatabase(initialDatabase),
+		mysql.WithDatabase("initial"),
 		// Only root may create databases and end the sessions of others.
 		mysql.WithUsername("root"),
 		mysql.WithPassword("mysql"),
@@ -151,5 +155,22 @@ func runMySQL(ctx context.Context) (testcontainers.Container, string, error) {
 		return nil, "", errors.Join(err, testcontainers.TerminateContainer(container))
 	}
 	connStr, err := container.ConnectionString(ctx)
+	return container, connStr, err
+}
+
+func runMSSQL(ctx context.Context) (testcontainers.Container, string, error) {
+	container, err := mssql.Run(
+		ctx,
+		"mcr.microsoft.com/mssql/server:2025-CU11-ubuntu-24.04",
+		mssql.WithAcceptEULA(),
+		mssql.WithPassword("Migrator-Test-1"),
+		testcontainers.WithWaitStrategyAndDeadline(startupTimeout,
+			wait.ForLog("Recovery is complete.").WithStartupTimeout(startupTimeout),
+			wait.ForListeningPort("1433/tcp").WithStartupTimeout(startupTimeout)),
+	)
+	if err != nil {
+		return nil, "", errors.Join(err, testcontainers.TerminateContainer(container))
+	}
+	connStr, err := container.ConnectionString(ctx, "database=master")
 	return container, connStr, err
 }

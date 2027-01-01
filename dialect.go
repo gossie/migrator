@@ -13,11 +13,13 @@ const (
 	_ Dialect = iota
 	PostgreSQL
 	MySQL
+	MSSQL // Microsoft SQL Server
 )
 
 // dialect contains everything that differs between the supported databases.
 type dialect struct {
 	createMigrationsTable string
+	createLockTable       string
 	insertMigration       string
 	// prepareLock is optional. It makes the connection of tx wait for locks
 	// without a time limit, and returns a function that undoes that.
@@ -34,6 +36,12 @@ var dialects = map[Dialect]dialect{
 				executed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 			)
 		`,
+		createLockTable: `
+			CREATE TABLE IF NOT EXISTS migrations_lock (
+				id INTEGER PRIMARY KEY,
+				counter BIGINT NOT NULL
+			)
+		`,
 		insertMigration: "INSERT INTO migrations (name, checksum) VALUES ($1, $2)",
 	},
 	MySQL: {
@@ -45,8 +53,35 @@ var dialects = map[Dialect]dialect{
 				executed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 			)
 		`,
+		createLockTable: `
+			CREATE TABLE IF NOT EXISTS migrations_lock (
+				id INTEGER PRIMARY KEY,
+				counter BIGINT NOT NULL
+			)
+		`,
 		insertMigration: "INSERT INTO migrations (name, checksum) VALUES (?, ?)",
 		prepareLock:     prepareMySQLLock,
+	},
+	// SQL Server waits for locks without a time limit by default. TIMESTAMP is
+	// not a point in time there, but a row version.
+	MSSQL: {
+		createMigrationsTable: `
+			IF OBJECT_ID(N'migrations', N'U') IS NULL
+			CREATE TABLE migrations (
+				id BIGINT IDENTITY PRIMARY KEY,
+				name NVARCHAR(256) NOT NULL,
+				checksum NVARCHAR(MAX),
+				executed_at DATETIME2 NOT NULL DEFAULT CURRENT_TIMESTAMP
+			)
+		`,
+		createLockTable: `
+			IF OBJECT_ID(N'migrations_lock', N'U') IS NULL
+			CREATE TABLE migrations_lock (
+				id INTEGER PRIMARY KEY,
+				counter BIGINT NOT NULL
+			)
+		`,
+		insertMigration: "INSERT INTO migrations (name, checksum) VALUES (@p1, @p2)",
 	},
 }
 
