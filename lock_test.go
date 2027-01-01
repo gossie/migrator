@@ -59,13 +59,13 @@ func losingLockMySQL(ctx context.Context, tx *sql.Tx) error {
 	return err
 }
 
-func runWithTimeout(t *testing.T, db *sql.DB, d database) (err error, panicked any) {
+func runWithTimeout(t *testing.T, m *migrator.Migrator) (err error, panicked any) {
 	t.Helper()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		defer func() { panicked = recover() }()
-		err = migrator.Run(db, d.dialect, lockSources)
+		err = m.Run(context.Background())
 	}()
 	select {
 	case <-done:
@@ -98,7 +98,6 @@ func TestHelperProcess(t *testing.T) {
 	if connStr == "" {
 		t.Skip("only used by TestConcurrentProcesses")
 	}
-	t.Cleanup(migrator.ResetMigrations)
 	i := slices.IndexFunc(databases, func(d database) bool { return d.name == os.Getenv(envDatabase) })
 	if i < 0 {
 		t.Fatalf("unknown database %q", os.Getenv(envDatabase))
@@ -115,8 +114,9 @@ func TestHelperProcess(t *testing.T) {
 	}
 	time.Sleep(time.Until(start))
 
-	migrator.RegisterFunc(d.createSlowly)
-	if err := migrator.Run(db, d.dialect, lockSources); err != nil {
+	m := migrator.New(db, d.dialect, lockSources)
+	m.RegisterFunc(d.createSlowly)
+	if err := m.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -158,13 +158,12 @@ func TestLock(t *testing.T) {
 	forEachDatabase(t, func(t *testing.T, d database) {
 		db := d.connect(t)
 		defer db.Close()
-		t.Cleanup(migrator.ResetMigrations)
 		db.SetMaxOpenConns(2)
 
 		t.Run("lost lock", func(t *testing.T) {
-			t.Cleanup(migrator.ResetMigrations)
-			migrator.RegisterFunc(d.losingLock)
-			err, _ := runWithTimeout(t, db, d)
+			m := migrator.New(db, d.dialect, lockSources)
+			m.RegisterFunc(d.losingLock)
+			err, _ := runWithTimeout(t, m)
 			if err == nil || !strings.Contains(err.Error(), "lock was lost") {
 				t.Errorf("expected an error about the lost lock, got %v", err)
 			}
@@ -174,20 +173,20 @@ func TestLock(t *testing.T) {
 		})
 
 		t.Run("panic", func(t *testing.T) {
-			t.Cleanup(migrator.ResetMigrations)
-			migrator.RegisterFunc(panicking)
-			if _, p := runWithTimeout(t, db, d); p != "test" {
+			m := migrator.New(db, d.dialect, lockSources)
+			m.RegisterFunc(panicking)
+			if _, p := runWithTimeout(t, m); p != "test" {
 				t.Errorf("unexpected result of recover: %v", p)
 			}
 		})
 
 		t.Run("concurrent runs share a small pool", func(t *testing.T) {
-			t.Cleanup(migrator.ResetMigrations)
-			migrator.RegisterFunc(d.createSlowly)
+			m := migrator.New(db, d.dialect, lockSources)
+			m.RegisterFunc(d.createSlowly)
 			const runs = 5
 			errs := make(chan error, runs)
 			for range runs {
-				go func() { errs <- migrator.Run(db, d.dialect, lockSources) }()
+				go func() { errs <- m.Run(context.Background()) }()
 			}
 			timeout := time.After(20 * time.Second)
 			for range runs {
@@ -211,7 +210,7 @@ func TestSingleConnection(t *testing.T) {
 	db := databases[0].open(t, "")
 	defer db.Close()
 	db.SetMaxOpenConns(1)
-	if err := migrator.Run(db, databases[0].dialect, lockSources); err == nil || !strings.Contains(err.Error(), "two connections") {
+	if err := migrator.New(db, databases[0].dialect, lockSources).Run(context.Background()); err == nil || !strings.Contains(err.Error(), "two connections") {
 		t.Errorf("expected an error about the connection limit, got %v", err)
 	}
 }

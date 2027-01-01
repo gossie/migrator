@@ -21,7 +21,7 @@ type dialect struct {
 	insertMigration       string
 	// prepareLock is optional. It makes the connection of tx wait for locks
 	// without a time limit, and returns a function that undoes that.
-	prepareLock func(ctx context.Context, tx *sql.Tx) (restore func(), err error)
+	prepareLock func(ctx context.Context, tx *sql.Tx) (restore func(context.Context), err error)
 }
 
 var dialects = map[Dialect]dialect{
@@ -55,19 +55,19 @@ const maxInnoDBLockWaitTimeout = 1073741824
 
 // prepareMySQLLock raises the time MySQL waits for a row lock, which is 50
 // seconds by default. Migrations of another process may take longer.
-func prepareMySQLLock(ctx context.Context, tx *sql.Tx) (func(), error) {
+func prepareMySQLLock(ctx context.Context, tx *sql.Tx) (func(context.Context), error) {
 	var previous int64
 	if err := tx.QueryRowContext(ctx, "SELECT @@SESSION.innodb_lock_wait_timeout").Scan(&previous); err != nil {
 		return nil, err
 	}
-	set := func(seconds int64) error {
+	set := func(ctx context.Context, seconds int64) error {
 		_, err := tx.ExecContext(ctx, fmt.Sprintf("SET SESSION innodb_lock_wait_timeout = %d", seconds))
 		return err
 	}
-	if err := set(maxInnoDBLockWaitTimeout); err != nil {
+	if err := set(ctx, maxInnoDBLockWaitTimeout); err != nil {
 		return nil, err
 	}
 	// The setting belongs to the connection, which returns to the pool. If it
 	// cannot be restored, the connection is broken and will not be used again.
-	return func() { _ = set(previous) }, nil
+	return func(ctx context.Context) { _ = set(ctx, previous) }, nil
 }
