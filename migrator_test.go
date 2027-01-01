@@ -18,9 +18,9 @@ func TestMigrate(t *testing.T) {
 	forEachDatabase(t, func(t *testing.T, d database) {
 		db := d.connect(t)
 		defer db.Close()
-		t.Cleanup(migrator.ResetMigrations)
+		m := migrator.New(db, d.dialect, sources)
 
-		migrator.RegisterFunc(func(ctx context.Context, tx *sql.Tx) error {
+		m.RegisterFunc(func(ctx context.Context, tx *sql.Tx) error {
 			statement := `
 			CREATE TABLE IF NOT EXISTS some_table (
 				id SERIAL PRIMARY KEY,
@@ -30,7 +30,7 @@ func TestMigrate(t *testing.T) {
 			_, err := tx.ExecContext(ctx, statement)
 			return err
 		})
-		err := migrator.Run(db, d.dialect, sources)
+		err := m.Run(context.Background())
 		if err != nil {
 			panic(err.Error())
 		}
@@ -50,9 +50,9 @@ func TestMigrationWasAlreadyApplied(t *testing.T) {
 	forEachDatabase(t, func(t *testing.T, d database) {
 		db := d.connect(t)
 		defer db.Close()
-		t.Cleanup(migrator.ResetMigrations)
+		m := migrator.New(db, d.dialect, sources)
 
-		migrator.RegisterFunc(func(ctx context.Context, tx *sql.Tx) error {
+		m.RegisterFunc(func(ctx context.Context, tx *sql.Tx) error {
 			statement := `
 			CREATE TABLE IF NOT EXISTS some_table (
 				id SERIAL PRIMARY KEY,
@@ -63,7 +63,7 @@ func TestMigrationWasAlreadyApplied(t *testing.T) {
 			return err
 		})
 
-		err := migrator.Run(db, d.dialect, sources)
+		err := m.Run(context.Background())
 		if err != nil {
 			panic(err.Error())
 		}
@@ -74,7 +74,7 @@ func TestMigrationWasAlreadyApplied(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		err = migrator.Run(db, d.dialect, sources)
+		err = m.Run(context.Background())
 		if err != nil {
 			panic(err.Error())
 		}
@@ -91,8 +91,6 @@ func TestMigrationWasAlreadyApplied(t *testing.T) {
 }
 
 func TestDuplicateMigrationNames(t *testing.T) {
-	t.Cleanup(migrator.ResetMigrations)
-
 	// sql.Open does not connect, and Run must fail before it needs to.
 	db, err := sql.Open("postgres", "")
 	if err != nil {
@@ -100,14 +98,15 @@ func TestDuplicateMigrationNames(t *testing.T) {
 	}
 	defer db.Close()
 
+	m := migrator.New(db, migrator.PostgreSQL, sources)
 	// Closures created by the same function literal share one name.
 	for range 2 {
-		migrator.RegisterFunc(func(ctx context.Context, tx *sql.Tx) error {
+		m.RegisterFunc(func(ctx context.Context, tx *sql.Tx) error {
 			return nil
 		})
 	}
 
-	err = migrator.Run(db, migrator.PostgreSQL, sources)
+	err = m.Run(context.Background())
 	if err == nil || !strings.Contains(err.Error(), "registered more than once") {
 		t.Errorf("expected an error about the duplicate name, got %v", err)
 	}
@@ -120,7 +119,7 @@ func TestUnknownDialect(t *testing.T) {
 	}
 	defer db.Close()
 	for _, d := range []migrator.Dialect{0, -1, 99} {
-		if err := migrator.Run(db, d, sources); err == nil || !strings.Contains(err.Error(), "unknown dialect") {
+		if err := migrator.New(db, d, sources).Run(context.Background()); err == nil || !strings.Contains(err.Error(), "unknown dialect") {
 			t.Errorf("expected an error about the dialect %d, got %v", d, err)
 		}
 	}
@@ -150,14 +149,14 @@ func TestChecksum(t *testing.T) {
 	forEachDatabase(t, func(t *testing.T, d database) {
 		db := d.connect(t)
 		defer db.Close()
-		t.Cleanup(migrator.ResetMigrations)
+		m := migrator.New(db, d.dialect, sources)
 
-		migrator.RegisterFunc(createUsers)
-		migrator.Register(createOrders{})
-		if err := migrator.Run(db, d.dialect, sources); err != nil {
+		m.RegisterFunc(createUsers)
+		m.Register(createOrders{})
+		if err := m.Run(context.Background()); err != nil {
 			t.Fatal(err)
 		}
-		if err := migrator.Run(db, d.dialect, sources); err != nil {
+		if err := m.Run(context.Background()); err != nil {
 			t.Fatalf("unchanged migrations must be accepted: %v", err)
 		}
 
@@ -167,14 +166,14 @@ func TestChecksum(t *testing.T) {
 		}
 		for table, name := range map[string]string{"users": "createUsers", "orders": "create-orders"} {
 			t.Run("changed "+name, func(t *testing.T) {
-				migrator.ResetMigrations()
-				// Registered first to show that nothing runs before the check.
-				migrator.RegisterFunc(createPending)
-				migrator.RegisterFunc(createUsers)
-				migrator.Register(createOrders{})
-
 				changed := strings.Replace(string(source), "CREATE TABLE "+table+" (id SERIAL", "CREATE TABLE "+table+" (id BIGSERIAL", 1)
-				err := migrator.Run(db, d.dialect, fstest.MapFS{"migrator_test.go": {Data: []byte(changed)}})
+				m := migrator.New(db, d.dialect, fstest.MapFS{"migrator_test.go": {Data: []byte(changed)}})
+				// Registered first to show that nothing runs before the check.
+				m.RegisterFunc(createPending)
+				m.RegisterFunc(createUsers)
+				m.Register(createOrders{})
+
+				err := m.Run(context.Background())
 				if err == nil || !strings.Contains(err.Error(), name+`" was changed`) {
 					t.Errorf("expected an error about %q, got %v", name, err)
 				}
@@ -188,6 +187,25 @@ func TestChecksum(t *testing.T) {
 					t.Error("the pending migration was executed despite the changed checksum")
 				}
 			})
+		}
+	})
+}
+
+// Every Migrator has its own migrations, so one process can migrate several
+// databases and use the same migration more than once.
+func TestIndependentMigrators(t *testing.T) {
+	forEachDatabase(t, func(t *testing.T, d database) {
+		for range 2 {
+			db := d.connect(t)
+			defer db.Close()
+			m := migrator.New(db, d.dialect, sources)
+			m.RegisterFunc(createUsers)
+			if err := m.Run(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if count := countMigrations(t, db); count != 1 {
+				t.Errorf("there were %v migrations", count)
+			}
 		}
 	})
 }

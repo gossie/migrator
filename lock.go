@@ -5,13 +5,19 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"sync"
+	"time"
 )
 
-// runMutex serializes the calls of Run within this process. Each call needs two
-// connections, so concurrent calls that wait for the lock could otherwise use
-// up the pool and block the one that holds it.
-var runMutex sync.Mutex
+// runSlot serializes the calls of Run within this process, across all instances
+// of Migrator, because these may share a pool. Each call needs two connections,
+// so concurrent calls that wait for the lock could otherwise use up the pool and
+// block the one that holds it. It is a channel and not a mutex, so that waiting
+// can be canceled.
+var runSlot = make(chan struct{}, 1)
+
+// restoreTimeout limits how long restoring the settings of a connection may
+// take, because that also happens after the context of Run is done.
+const restoreTimeout = 5 * time.Second
 
 // lock is held as long as its transaction is open, because that transaction has
 // updated the only row of the table migrations_lock. The database releases it
@@ -28,9 +34,20 @@ type lock struct {
 // migrations, because they are committed one by one, and because some databases
 // implicitly commit on DDL statements.
 func withLock(ctx context.Context, db *sql.DB, d dialect, f func(l *lock) error) error {
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("cannot acquire the migration lock: %w", err)
+	}
+	defer conn.Close()
+
+	// database/sql rolls back a transaction as soon as its context is done. That
+	// must not happen here: the lock has to be held until f has returned, and the
+	// connection must not return to the pool before its settings are restored.
+	// The statements use ctx, so waiting for the lock can be canceled.
+	//
 	// Read committed, because stricter levels may report a conflict instead of
 	// waiting for the current holder.
-	tx, err := db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	tx, err := conn.BeginTx(context.WithoutCancel(ctx), &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return fmt.Errorf("cannot acquire the migration lock: %w", err)
 	}
@@ -43,7 +60,11 @@ func withLock(ctx context.Context, db *sql.DB, d dialect, f func(l *lock) error)
 		if err != nil {
 			return fmt.Errorf("cannot acquire the migration lock: %w", err)
 		}
-		defer restore()
+		defer func() {
+			ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), restoreTimeout)
+			defer cancel()
+			restore(ctx)
+		}()
 	}
 
 	l := &lock{tx: tx}
@@ -56,6 +77,9 @@ func withLock(ctx context.Context, db *sql.DB, d dialect, f func(l *lock) error)
 // check returns an error if the lock was lost.
 func (l *lock) check(ctx context.Context) error {
 	if err := l.touch(ctx); err != nil {
+		if ctx.Err() != nil {
+			return err
+		}
 		return fmt.Errorf("the migration lock was lost: %w", err)
 	}
 	return nil

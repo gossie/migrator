@@ -16,8 +16,6 @@ const (
 	bootstrapDelay    = 100 * time.Millisecond
 )
 
-var migrations []Migration
-
 type Migration interface {
 	Name() string
 	Migrate(ctx context.Context, tx *sql.Tx) error
@@ -33,24 +31,43 @@ func (mf MigrationFunc) Migrate(ctx context.Context, tx *sql.Tx) error {
 	return mf(ctx, tx)
 }
 
-func Register(migration Migration) {
-	migrations = append(migrations, migration)
+// Migrator executes migrations against one database. Create it with New. It must
+// not be modified while Run is executing.
+type Migrator struct {
+	db         *sql.DB
+	dialect    Dialect
+	sources    fs.FS
+	migrations []Migration
 }
 
-func RegisterFunc(migration func(ctx context.Context, tx *sql.Tx) error) {
-	Register(MigrationFunc(migration))
-}
-
-// Run executes all registered migrations in registration order. Migrations
-// whose name is already recorded in the migrations table are skipped.
+// New returns a Migrator without any migrations. It does not access the
+// database, and invalid arguments are only reported by Run.
 //
 // The checksum of a migration is computed from its source code, which has to be
 // part of sources. Usually that is an embed.FS declared next to the migrations:
 //
 //	//go:embed *.go
 //	var sources embed.FS
+func New(db *sql.DB, dialect Dialect, sources fs.FS) *Migrator {
+	return &Migrator{db: db, dialect: dialect, sources: sources}
+}
+
+// Register adds a migration. Migrations are executed in the order in which they
+// are registered.
+func (m *Migrator) Register(migration Migration) {
+	m.migrations = append(m.migrations, migration)
+}
+
+// RegisterFunc adds a function as a migration. Its name is the Go name of the
+// function.
+func (m *Migrator) RegisterFunc(migration func(ctx context.Context, tx *sql.Tx) error) {
+	m.Register(MigrationFunc(migration))
+}
+
+// Run executes all registered migrations in registration order. Migrations
+// whose name is already recorded in the migrations table are skipped.
 //
-// The checksum covers the function passed to RegisterFunc or the Migrate method
+// The checksum of a migration covers the function passed to RegisterFunc or the Migrate method
 // of the type passed to Register, but not the code or constants they refer to.
 // Comments and formatting are ignored.
 //
@@ -67,39 +84,54 @@ func RegisterFunc(migration func(ctx context.Context, tx *sql.Tx) error) {
 // Run holds a lock in the database while it works. Concurrent calls against the
 // same database, also from other processes or hosts, wait for each other. The
 // lock occupies a connection, so db has to allow at least two open connections.
-func Run(db *sql.DB, dialect Dialect, sources fs.FS) error {
-	d, ok := dialects[dialect]
-	if !ok {
-		return fmt.Errorf("unknown dialect %d, use one of the constants of this package", dialect)
+//
+// If ctx is done, Run stops waiting for the lock, rolls back the current
+// migration and returns an error that wraps ctx.Err(). Migrations receive ctx
+// and should pass it on, otherwise their current statement is not interrupted.
+func (m *Migrator) Run(ctx context.Context) error {
+	err := m.run(ctx)
+	// Some drivers report a canceled statement with an error of their own.
+	if ctxErr := ctx.Err(); err != nil && ctxErr != nil && !errors.Is(err, ctxErr) {
+		return fmt.Errorf("%w: %w", ctxErr, err)
 	}
-	if err := checkUniqueNames(migrations); err != nil {
+	return err
+}
+
+func (m *Migrator) run(ctx context.Context) error {
+	d, ok := dialects[m.dialect]
+	if !ok {
+		return fmt.Errorf("unknown dialect %d, use one of the constants of this package", m.dialect)
+	}
+	if err := checkUniqueNames(m.migrations); err != nil {
 		return err
 	}
-	checksums, err := computeChecksums(migrations, sources)
+	checksums, err := computeChecksums(m.migrations, m.sources)
 	if err != nil {
 		return err
 	}
 
-	if db.Stats().MaxOpenConnections == 1 {
+	if m.db.Stats().MaxOpenConnections == 1 {
 		return errors.New("migrations need two connections, but the database handle is limited to one")
 	}
 
-	runMutex.Lock()
-	defer runMutex.Unlock()
+	select {
+	case runSlot <- struct{}{}:
+		defer func() { <-runSlot }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 
-	ctx := context.Background()
-
-	if err := bootstrap(ctx, db, d); err != nil {
+	if err := bootstrap(ctx, m.db, d); err != nil {
 		return err
 	}
-	return withLock(ctx, db, d, func(l *lock) error {
-		return run(ctx, db, d, l, migrations, checksums)
+	return withLock(ctx, m.db, d, func(l *lock) error {
+		return runPending(ctx, m.db, d, l, m.migrations, checksums)
 	})
 }
 
-// run executes the pending migrations while l is held. Otherwise the set of
+// runPending executes the pending migrations while l is held. Otherwise the set of
 // applied migrations could change in the meantime.
-func run(ctx context.Context, db *sql.DB, d dialect, l *lock, migrations []Migration, checksums map[string]sql.NullString) error {
+func runPending(ctx context.Context, db *sql.DB, d dialect, l *lock, migrations []Migration, checksums map[string]sql.NullString) error {
 	applied, err := appliedChecksums(ctx, db)
 	if err != nil {
 		return err
@@ -129,7 +161,7 @@ func run(ctx context.Context, db *sql.DB, d dialect, l *lock, migrations []Migra
 			return l.check(ctx)
 		})
 		if err != nil {
-			return err
+			return fmt.Errorf("migration %q failed: %w", m.Name(), err)
 		}
 	}
 	return nil
@@ -198,7 +230,11 @@ func inTx(ctx context.Context, db *sql.DB, f func(tx *sql.Tx) error) error {
 	defer tx.Rollback()
 
 	if err := f(tx); err != nil {
-		return errors.Join(err, tx.Rollback())
+		// If ctx is done, the transaction may already have been rolled back.
+		if rollbackErr := tx.Rollback(); !errors.Is(rollbackErr, sql.ErrTxDone) {
+			err = errors.Join(err, rollbackErr)
+		}
+		return err
 	}
 	return tx.Commit()
 }
@@ -214,7 +250,11 @@ func bootstrap(ctx context.Context, db *sql.DB, d dialect) error {
 	var err error
 	for attempt := range bootstrapAttempts {
 		if attempt > 0 {
-			time.Sleep(bootstrapDelay)
+			select {
+			case <-time.After(bootstrapDelay):
+			case <-ctx.Done():
+				return fmt.Errorf("cannot create the tables of the migrator: %w", err)
+			}
 		}
 		err = inTx(ctx, db, func(tx *sql.Tx) error {
 			return createTables(ctx, tx, d)

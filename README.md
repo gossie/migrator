@@ -35,10 +35,11 @@ import (
 //go:embed *.go
 var sources embed.FS
 
-func Run(db *sql.DB) error {
-	migrator.RegisterFunc(createUsers)
-	migrator.Register(addEmail{})
-	return migrator.Run(db, migrator.PostgreSQL, sources)
+func Run(ctx context.Context, db *sql.DB) error {
+	m := migrator.New(db, migrator.PostgreSQL, sources)
+	m.RegisterFunc(createUsers)
+	m.Register(addEmail{})
+	return m.Run(ctx)
 }
 
 // A function is the simplest form of a migration.
@@ -58,7 +59,7 @@ func (addEmail) Migrate(ctx context.Context, tx *sql.Tx) error {
 }
 ```
 
-The second argument of `migrator.Run` is the dialect of your database, `migrator.PostgreSQL` or `migrator.MySQL`.
+The second argument of `migrator.New` is the dialect of your database, `migrator.PostgreSQL` or `migrator.MySQL`.
 
 Then run the migrations when your application starts:
 
@@ -67,18 +68,24 @@ db, err := sql.Open("postgres", connectionString)
 if err != nil {
 	log.Fatal(err)
 }
-if err := migrations.Run(db); err != nil {
+if err := migrations.Run(context.Background(), db); err != nil {
 	log.Fatal(err)
 }
 ```
 
-Register each migration only once per process. The registry is global, so calling `migrations.Run` from the example a second time returns an error about duplicate names.
+Each `Migrator` has its own list of migrations, so a process can migrate several databases. Calls of `Run` within a process are executed one after the other, even for different databases. A migration must therefore not call `Run` itself.
+
+### Cancellation
+
+Pass a context with a timeout or one that is canceled on shutdown, for example from `signal.NotifyContext`. If it is done, `Run` stops waiting for the lock, rolls back the current migration and returns an error that wraps `ctx.Err()`. Migrations should pass their context to all statements, otherwise the current one is not interrupted.
+
+In MySQL, schema changes cannot be rolled back, so a canceled migration can leave changes behind (see [MySQL](#mysql)).
 
 ## How it works
 
 Migrations are executed in the order in which they are registered. Applied migrations are recorded in the table `migrations`, which the library creates itself, and are skipped from then on.
 
-Each migration shares a transaction with the entry that records it. Use the given `*sql.Tx` for all statements, and do not commit or roll back yourself. If a migration fails, it is rolled back and `Run` returns the error. Earlier migrations stay applied, later ones are not executed.
+Each migration shares a transaction with the entry that records it. Use the given `*sql.Tx` for all statements, and do not commit or roll back yourself. If a migration fails, it is rolled back and `Run` returns the error together with the name of the migration. Earlier migrations stay applied, later ones are not executed.
 
 ### Names
 
