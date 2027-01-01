@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"embed"
+	"errors"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -22,8 +23,8 @@ func TestMigrate(t *testing.T) {
 
 		m.RegisterFunc(func(ctx context.Context, tx *sql.Tx) error {
 			statement := `
-			CREATE TABLE IF NOT EXISTS some_table (
-				id SERIAL PRIMARY KEY,
+			CREATE TABLE some_table (
+				id INT PRIMARY KEY,
 				name VARCHAR(256) NOT NULL
 			)
 		`
@@ -54,8 +55,8 @@ func TestMigrationWasAlreadyApplied(t *testing.T) {
 
 		m.RegisterFunc(func(ctx context.Context, tx *sql.Tx) error {
 			statement := `
-			CREATE TABLE IF NOT EXISTS some_table (
-				id SERIAL PRIMARY KEY,
+			CREATE TABLE some_table (
+				id INT PRIMARY KEY,
 				name VARCHAR(256) NOT NULL
 			)
 		`
@@ -127,7 +128,7 @@ func TestUnknownDialect(t *testing.T) {
 
 // Not idempotent on purpose: executing it twice fails.
 func createUsers(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, "CREATE TABLE users (id SERIAL PRIMARY KEY)")
+	_, err := tx.ExecContext(ctx, "CREATE TABLE users (id INT PRIMARY KEY)")
 	return err
 }
 
@@ -136,12 +137,12 @@ type createOrders struct{}
 func (createOrders) Name() string { return "create-orders" }
 
 func (createOrders) Migrate(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, "CREATE TABLE orders (id SERIAL PRIMARY KEY)")
+	_, err := tx.ExecContext(ctx, "CREATE TABLE orders (id INT PRIMARY KEY)")
 	return err
 }
 
 func createPending(ctx context.Context, tx *sql.Tx) error {
-	_, err := tx.ExecContext(ctx, "CREATE TABLE pending (id SERIAL PRIMARY KEY)")
+	_, err := tx.ExecContext(ctx, "CREATE TABLE pending (id INT PRIMARY KEY)")
 	return err
 }
 
@@ -166,7 +167,7 @@ func TestChecksum(t *testing.T) {
 		}
 		for table, name := range map[string]string{"users": "createUsers", "orders": "create-orders"} {
 			t.Run("changed "+name, func(t *testing.T) {
-				changed := strings.Replace(string(source), "CREATE TABLE "+table+" (id SERIAL", "CREATE TABLE "+table+" (id BIGSERIAL", 1)
+				changed := strings.Replace(string(source), "CREATE TABLE "+table+" (id INT", "CREATE TABLE "+table+" (id BIGINT", 1)
 				m := migrator.New(db, d.dialect, fstest.MapFS{"migrator_test.go": {Data: []byte(changed)}})
 				// Registered first to show that nothing runs before the check.
 				m.RegisterFunc(createPending)
@@ -206,6 +207,42 @@ func TestIndependentMigrators(t *testing.T) {
 			if count := countMigrations(t, db); count != 1 {
 				t.Errorf("there were %v migrations", count)
 			}
+		}
+	})
+}
+
+var errFailing = errors.New("failing on purpose")
+
+func failing(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, "CREATE TABLE failing (id INT PRIMARY KEY)"); err != nil {
+		return err
+	}
+	return errFailing
+}
+
+func TestFailedMigrationIsRolledBack(t *testing.T) {
+	forEachDatabase(t, func(t *testing.T, d database) {
+		if d.dialect == migrator.MySQL {
+			t.Skip("MySQL cannot roll back schema changes, see TestMySQL")
+		}
+		db := d.connect(t)
+		defer db.Close()
+		m := migrator.New(db, d.dialect, sources)
+
+		m.RegisterFunc(createUsers)
+		m.RegisterFunc(failing)
+		if err := m.Run(context.Background()); !errors.Is(err, errFailing) {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if count := countMigrations(t, db); count != 1 {
+			t.Errorf("only the first migration must be recorded, there were %v", count)
+		}
+		var tables int
+		if err := db.QueryRow("SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'failing'").Scan(&tables); err != nil {
+			t.Fatal(err)
+		}
+		if tables != 0 {
+			t.Error("the table must not exist after the rollback")
 		}
 	})
 }

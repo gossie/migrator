@@ -102,16 +102,11 @@ func (l *lock) touch(ctx context.Context) error {
 	return nil
 }
 
-func createLockTable(ctx context.Context, tx *sql.Tx) error {
-	statement := `
-			CREATE TABLE IF NOT EXISTS migrations_lock (
-				id INTEGER PRIMARY KEY,
-				counter BIGINT NOT NULL
-			)
-		`
-	if _, err := tx.ExecContext(ctx, statement); err != nil {
+func createLockTable(ctx context.Context, tx *sql.Tx, d dialect) error {
+	if _, err := tx.ExecContext(ctx, d.createLockTable); err != nil {
 		return err
 	}
+	// In SQL Server, this waits as long as another process holds the lock.
 	var count int
 	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM migrations_lock").Scan(&count); err != nil {
 		return err
